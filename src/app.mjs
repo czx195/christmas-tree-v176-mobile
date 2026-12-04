@@ -65,7 +65,7 @@ const DB_NAME = "GrandTreeDB_v17_Clean";
         function initDraggableTitle(){const t=document.getElementById('title-container');let d=false,ox=0,oy=0;const start=e=>{const r=t.getBoundingClientRect();d=true;ox=e.clientX-r.left;oy=e.clientY-r.top;t.style.transform='none';t.style.left=r.left+'px';t.style.top=r.top+'px';};const move=e=>{if(!d)return;const w=window.innerWidth,h=window.innerHeight;t.style.left=Math.max(-30,Math.min(w-60,Math.round(e.clientX-ox)))+'px';t.style.top=Math.max(0,Math.min(h-70,Math.round(e.clientY-oy)))+'px';};t.addEventListener('pointerdown',e=>{try{t.setPointerCapture(e.pointerId)}catch(_){};start(e);});t.addEventListener('pointermove',move);['pointerup','pointercancel','pointerleave'].forEach(n=>t.addEventListener(n,()=>{d=false;}));}
         window.toggleUI=()=> { STATE.uiVisible=!STATE.uiVisible; document.getElementById('left-sidebar').classList.toggle('panel-hidden', !STATE.uiVisible); document.querySelector('.bottom-left-panel').classList.toggle('panel-hidden', !STATE.uiVisible); };
         window.toggleHandControl=async()=> {
-            if (camStarting) return;
+            if (camStarting || modelStarting) return;
             if (camStream && camStream.active) {
                 camStream.getTracks().forEach(t => t.stop());
                 camStream = null;
@@ -77,9 +77,6 @@ const DB_NAME = "GrandTreeDB_v17_Clean";
             } else {
                 await initMediaPipe();
             }
-            const on = !!(camStream && camStream.active);
-            document.getElementById('toggle-cam-btn').textContent = on ? '✋ 关闭手势' : '✋ 开启手势';
-            document.querySelector('#mb-cam span').textContent = on ? '关闭手势' : '手势';
         };
         window.toggleFullScreen=()=> { if(!document.fullscreenElement)document.documentElement.requestFullscreen();else document.exitFullscreen(); };
         function loadTextConfig() { const s=JSON.parse(localStorage.getItem('v16_text_config')); if(s){ document.getElementById('input-line1').value=s.line1||""; document.getElementById('input-line2').value=s.line2||""; document.getElementById('font-select').value=s.fontKey||"style1"; document.getElementById('slider-fontsize').value=s.size||100; document.getElementById('color-picker').value=s.color||"#fceea7"; applyTextConfig(s.fontKey,s.line1,s.line2,s.size,s.color); } else { document.getElementById('input-line1').value="Merry"; document.getElementById('input-line2').value="Christmas"; applyTextConfig("style1","Merry","Christmas",100,"#fceea7"); } }
@@ -277,12 +274,13 @@ window.addEventListener('keydown', (e) => {
         window.applyParticleSettings=()=>{const ph=particleSystem.filter(p=>p.type==='PHOTO');const tr=[];mainGroup.children.forEach(c=>{if(c!==photoMeshGroup)tr.push(c)});tr.forEach(c=>mainGroup.remove(c));particleSystem=[...ph];CONFIG.particles.count=parseInt(document.getElementById('slider-tree').value);CONFIG.particles.dustCount=parseInt(document.getElementById('slider-dust').value);createParticles();createDust();createSnow();};
 
         // ---------- 摄像头 / 手势：带可见状态与重试 ----------
-        let CAM_STATE = 'idle', camStream = null, camStarting = false;
+        let CAM_STATE = 'idle', camStream = null, camStarting = false, modelStarting = false;
 
         function camHint() {
             switch (CAM_STATE) {
                 case 'live': return STATE.hand.detected ? ' · 手势识别中' : ' · 等待手势（20-30cm）';
-                case 'requesting': return ' · 摄像头连接中…';
+                case 'requesting': return ' · 正在请求摄像头…';
+                case 'loading-model': return ' · 摄像头已开启，正在加载手势模型…';
                 case 'denied': return ' · 摄像头权限被拒：点『开启手势』重试';
                 case 'busy': return ' · 摄像头被其他页面占用：关掉后重新开启';
                 case 'no-device': return ' · 没找到摄像头';
@@ -302,13 +300,50 @@ window.addEventListener('keydown', (e) => {
                 dot.style.background = c;
                 dot.style.boxShadow = '0 0 6px ' + c;
             }
-            const names = { idle: '摄像头未启动', requesting: '摄像头连接中…', live: '摄像头已连接', denied: '权限被拒',
+            const names = { idle: '摄像头未启动', requesting: '正在请求摄像头…', 'loading-model': '摄像头已开启，正在加载手势模型…',
+                            live: '手势已开启，请把手放在前置摄像头前', denied: '权限被拒',
                             busy: '被其他页面占用', 'no-device': '未找到摄像头', ended: '摄像头已断开', error: '摄像头异常' };
             const msg = document.getElementById('cam-msg');
-            if (msg) msg.innerText = detail ? ((names[state] || state) + '：' + detail) : (names[state] || state);
+            const message = detail ? ((names[state] || state) + '：' + detail) : (names[state] || state);
+            if (msg) msg.innerText = message;
+            const feedback = document.getElementById('camera-feedback');
+            if (feedback) {
+                feedback.textContent = message;
+                feedback.classList.toggle('show', state !== 'idle');
+                feedback.classList.toggle('error', ['denied', 'busy', 'no-device', 'ended', 'error'].includes(state));
+            }
+            const pending = state === 'requesting' || state === 'loading-model';
+            document.getElementById('toggle-cam-btn').textContent = pending ? '✋ 连接中…' : state === 'live' ? '✋ 关闭手势' : '✋ 开启手势';
+            document.querySelector('#mb-cam span').textContent = pending ? '连接中' : state === 'live' ? '关闭手势' : '手势';
             const btn = document.getElementById('cam-retry');
-            if (btn) btn.classList.toggle('show', state !== 'live' && state !== 'requesting');
+            if (btn) btn.classList.toggle('show', !['live', 'requesting', 'loading-model'].includes(state));
             refreshHint();
+        }
+
+        function withTimeout(promise, ms, reason) {
+            let timer;
+            return Promise.race([promise, new Promise((_, reject) => { timer = setTimeout(() => reject(new Error(reason)), ms); })])
+                .finally(() => clearTimeout(timer));
+        }
+
+        function waitForVideoFrame(video) {
+            if (video.readyState >= 2 && video.videoWidth > 0) return Promise.resolve();
+            return new Promise((resolve, reject) => {
+                const timer = setTimeout(() => { cleanup(); reject(new Error('VideoFrameTimeout')); }, 12000);
+                const cleanup = () => {
+                    clearTimeout(timer);
+                    video.removeEventListener('loadeddata', ready);
+                    video.removeEventListener('playing', ready);
+                };
+                const ready = () => {
+                    if (video.readyState < 2 || video.videoWidth === 0) return;
+                    cleanup();
+                    resolve();
+                };
+                video.addEventListener('loadeddata', ready);
+                video.addEventListener('playing', ready);
+                ready();
+            });
         }
 
         async function startCamera() {
@@ -325,20 +360,33 @@ window.addEventListener('keydown', (e) => {
                 camStream = stream;
                 videoElement = document.getElementById('webcam-video');
                 videoElement.srcObject = stream;
-                await videoElement.play().catch(() => {});
+                videoElement.muted = true;
+                videoElement.playsInline = true;
+                await withTimeout(videoElement.play(), 12000, 'VideoPlayTimeout');
+                await waitForVideoFrame(videoElement);
                 const track = stream.getVideoTracks()[0];
-                if (track) track.addEventListener('ended', () => setCamState('ended'));
-                setCamState('live');
+                if (track) track.addEventListener('ended', () => {
+                    if (camStream !== stream) return;
+                    camStream = null;
+                    videoElement.srcObject = null;
+                    setCamState('ended');
+                });
+                setCamState(handLandmarker ? 'live' : 'loading-model');
                 return true;
             } catch (e) {
                 const n = (e && e.name) || '';
+                if (camStream) camStream.getTracks().forEach(t => { try { t.stop(); } catch (_) {} });
+                camStream = null;
+                if (videoElement) videoElement.srcObject = null;
                 if (n === 'NotAllowedError' || n === 'SecurityError' || n === 'PermissionDeniedError') {
-                    setCamState('denied', '在地址栏摄像头图标里允许');
+                    setCamState('denied', '请在浏览器的网站设置中允许摄像头，再点手势重试');
                 } else if (n === 'NotReadableError' || n === 'TrackStartError' || n === 'AbortError') {
                     setCamState('busy', '关掉其他占用摄像头的标签页');
                     setTimeout(() => { if (CAM_STATE === 'busy') startCamera(); }, 4000);
                 } else if (n === 'NotFoundError' || n === 'DevicesNotFoundError' || n === 'OverconstrainedError') {
                     setCamState('no-device');
+                } else if (e.message === 'VideoPlayTimeout' || e.message === 'VideoFrameTimeout' || n === 'NotSupportedError') {
+                    setCamState('error', '已获授权，但视频没有开始播放；请重新点手势');
                 } else {
                     setCamState('error', n || String(e));
                 }
@@ -350,19 +398,24 @@ window.addEventListener('keydown', (e) => {
         }
 
         async function initMediaPipe() {
-            if (!(await startCamera())) return;
+            if (modelStarting) return;
+            modelStarting = true;
             try {
+                if (!(await startCamera())) return;
                 const v = await FilesetResolver.forVisionTasks("./vendor/mediapipe/wasm");
                 const opts = (delegate) => ({ baseOptions: { modelAssetPath: "./vendor/mediapipe/hand_landmarker.task", delegate: delegate }, runningMode: "VIDEO", numHands: 1 });
                 try { handLandmarker = await HandLandmarker.createFromOptions(v, opts("GPU")); }
                 catch (errGPU) { console.warn('GPU delegate failed, retry CPU', errGPU); handLandmarker = await HandLandmarker.createFromOptions(v, opts("CPU")); }
-                predictWebcam();
+                setCamState('live');
+                if (!predictionLoopStarted) { predictionLoopStarted = true; predictWebcam(); }
             } catch (e) {
                 console.warn('hand model failed', e);
                 if (camStream) camStream.getTracks().forEach(t => t.stop());
                 camStream = null;
                 if (videoElement) videoElement.srcObject = null;
-                setCamState('error', '手势模型加载失败');
+                setCamState('error', '摄像头已授权，但手势模型加载失败；请点手势重试');
+            } finally {
+                modelStarting = false;
             }
         }
 
@@ -374,7 +427,31 @@ window.addEventListener('keydown', (e) => {
         window.addEventListener('pagehide', () => {
             if (camStream) camStream.getTracks().forEach(t => { try { t.stop(); } catch (e) {} });
         });
-        let lvt=-1,lastDetect=0;async function predictWebcam(){if(videoElement&&handLandmarker&&videoElement.readyState>=2&&videoElement.currentTime!==lvt){const now=performance.now();if(now-lastDetect>=(IS_MOBILE?70:33)){lastDetect=now;lvt=videoElement.currentTime;try{const r=handLandmarker.detectForVideo(videoElement,now);processGestures(r);refreshHint();document.getElementById('cam-status').classList.toggle('active',r.landmarks.length>0);}catch(e){console.warn(e);}}}requestAnimationFrame(predictWebcam);}
+        let lvt=-1,lastDetect=0,detectErrors=0,predictionLoopStarted=false;
+        async function predictWebcam(){
+            if(videoElement&&handLandmarker&&videoElement.readyState>=2&&videoElement.currentTime!==lvt){
+                const now=performance.now();
+                if(now-lastDetect>=(IS_MOBILE?70:33)){
+                    lastDetect=now;lvt=videoElement.currentTime;
+                    try{
+                        const r=handLandmarker.detectForVideo(videoElement,now);
+                        detectErrors=0;
+                        processGestures(r);refreshHint();
+                        document.getElementById('cam-status').classList.toggle('active',r.landmarks.length>0);
+                    }catch(e){
+                        console.warn('hand detection failed',e);
+                        if(++detectErrors>=3){
+                            if(camStream) camStream.getTracks().forEach(t=>t.stop());
+                            camStream=null;
+                            if(videoElement) videoElement.srcObject=null;
+                            handLandmarker.close();handLandmarker=null;
+                            setCamState('error','手势识别运行失败；请点手势重试');
+                        }
+                    }
+                }
+            }
+            requestAnimationFrame(predictWebcam);
+        }
         function processGestures(r){if(r.landmarks&&r.landmarks.length>0){STATE.hand.detected=true;const lm=r.landmarks[0];STATE.hand.x=(lm[9].x-0.5)*2;STATE.hand.y=(lm[9].y-0.5)*2;const thumb=lm[4],index=lm[8],wrist=lm[0],middle=lm[12];const pd=Math.hypot(thumb.x-index.x,thumb.y-index.y);const od=Math.hypot(middle.x-wrist.x,middle.y-wrist.y);if(STATE.mode==='FOCUS'){if(pd>0.1)setMode('SCATTER');return;}if(pd<0.05&&STATE.mode!=='FOCUS')triggerPhotoGrab();else if(od>0.4)setMode('SCATTER');else if(od<0.2)setMode('TREE');}else STATE.hand.detected=false;}
 
         window.setupEvents=()=>{

@@ -34554,7 +34554,7 @@
     document.querySelector(".bottom-left-panel").classList.toggle("panel-hidden", !STATE.uiVisible);
   };
   window.toggleHandControl = async () => {
-    if (camStarting) return;
+    if (camStarting || modelStarting) return;
     if (camStream && camStream.active) {
       camStream.getTracks().forEach((t) => t.stop());
       camStream = null;
@@ -34566,9 +34566,6 @@
     } else {
       await initMediaPipe();
     }
-    const on = !!(camStream && camStream.active);
-    document.getElementById("toggle-cam-btn").textContent = on ? "\u270B \u5173\u95ED\u624B\u52BF" : "\u270B \u5F00\u542F\u624B\u52BF";
-    document.querySelector("#mb-cam span").textContent = on ? "\u5173\u95ED\u624B\u52BF" : "\u624B\u52BF";
   };
   window.toggleFullScreen = () => {
     if (!document.fullscreenElement) document.documentElement.requestFullscreen();
@@ -35056,12 +35053,15 @@
   var CAM_STATE = "idle";
   var camStream = null;
   var camStarting = false;
+  var modelStarting = false;
   function camHint() {
     switch (CAM_STATE) {
       case "live":
         return STATE.hand.detected ? " \xB7 \u624B\u52BF\u8BC6\u522B\u4E2D" : " \xB7 \u7B49\u5F85\u624B\u52BF\uFF0820-30cm\uFF09";
       case "requesting":
-        return " \xB7 \u6444\u50CF\u5934\u8FDE\u63A5\u4E2D\u2026";
+        return " \xB7 \u6B63\u5728\u8BF7\u6C42\u6444\u50CF\u5934\u2026";
+      case "loading-model":
+        return " \xB7 \u6444\u50CF\u5934\u5DF2\u5F00\u542F\uFF0C\u6B63\u5728\u52A0\u8F7D\u624B\u52BF\u6A21\u578B\u2026";
       case "denied":
         return " \xB7 \u6444\u50CF\u5934\u6743\u9650\u88AB\u62D2\uFF1A\u70B9\u300E\u5F00\u542F\u624B\u52BF\u300F\u91CD\u8BD5";
       case "busy":
@@ -35088,8 +35088,9 @@
     }
     const names = {
       idle: "\u6444\u50CF\u5934\u672A\u542F\u52A8",
-      requesting: "\u6444\u50CF\u5934\u8FDE\u63A5\u4E2D\u2026",
-      live: "\u6444\u50CF\u5934\u5DF2\u8FDE\u63A5",
+      requesting: "\u6B63\u5728\u8BF7\u6C42\u6444\u50CF\u5934\u2026",
+      "loading-model": "\u6444\u50CF\u5934\u5DF2\u5F00\u542F\uFF0C\u6B63\u5728\u52A0\u8F7D\u624B\u52BF\u6A21\u578B\u2026",
+      live: "\u624B\u52BF\u5DF2\u5F00\u542F\uFF0C\u8BF7\u628A\u624B\u653E\u5728\u524D\u7F6E\u6444\u50CF\u5934\u524D",
       denied: "\u6743\u9650\u88AB\u62D2",
       busy: "\u88AB\u5176\u4ED6\u9875\u9762\u5360\u7528",
       "no-device": "\u672A\u627E\u5230\u6444\u50CF\u5934",
@@ -35097,10 +35098,48 @@
       error: "\u6444\u50CF\u5934\u5F02\u5E38"
     };
     const msg = document.getElementById("cam-msg");
-    if (msg) msg.innerText = detail ? (names[state] || state) + "\uFF1A" + detail : names[state] || state;
+    const message = detail ? (names[state] || state) + "\uFF1A" + detail : names[state] || state;
+    if (msg) msg.innerText = message;
+    const feedback = document.getElementById("camera-feedback");
+    if (feedback) {
+      feedback.textContent = message;
+      feedback.classList.toggle("show", state !== "idle");
+      feedback.classList.toggle("error", ["denied", "busy", "no-device", "ended", "error"].includes(state));
+    }
+    const pending = state === "requesting" || state === "loading-model";
+    document.getElementById("toggle-cam-btn").textContent = pending ? "\u270B \u8FDE\u63A5\u4E2D\u2026" : state === "live" ? "\u270B \u5173\u95ED\u624B\u52BF" : "\u270B \u5F00\u542F\u624B\u52BF";
+    document.querySelector("#mb-cam span").textContent = pending ? "\u8FDE\u63A5\u4E2D" : state === "live" ? "\u5173\u95ED\u624B\u52BF" : "\u624B\u52BF";
     const btn = document.getElementById("cam-retry");
-    if (btn) btn.classList.toggle("show", state !== "live" && state !== "requesting");
+    if (btn) btn.classList.toggle("show", !["live", "requesting", "loading-model"].includes(state));
     refreshHint();
+  }
+  function withTimeout(promise, ms, reason) {
+    let timer;
+    return Promise.race([promise, new Promise((_, reject) => {
+      timer = setTimeout(() => reject(new Error(reason)), ms);
+    })]).finally(() => clearTimeout(timer));
+  }
+  function waitForVideoFrame(video) {
+    if (video.readyState >= 2 && video.videoWidth > 0) return Promise.resolve();
+    return new Promise((resolve2, reject) => {
+      const timer = setTimeout(() => {
+        cleanup();
+        reject(new Error("VideoFrameTimeout"));
+      }, 12e3);
+      const cleanup = () => {
+        clearTimeout(timer);
+        video.removeEventListener("loadeddata", ready);
+        video.removeEventListener("playing", ready);
+      };
+      const ready = () => {
+        if (video.readyState < 2 || video.videoWidth === 0) return;
+        cleanup();
+        resolve2();
+      };
+      video.addEventListener("loadeddata", ready);
+      video.addEventListener("playing", ready);
+      ready();
+    });
   }
   async function startCamera() {
     if (camStarting) return false;
@@ -35127,16 +35166,31 @@
       camStream = stream;
       videoElement = document.getElementById("webcam-video");
       videoElement.srcObject = stream;
-      await videoElement.play().catch(() => {
-      });
+      videoElement.muted = true;
+      videoElement.playsInline = true;
+      await withTimeout(videoElement.play(), 12e3, "VideoPlayTimeout");
+      await waitForVideoFrame(videoElement);
       const track = stream.getVideoTracks()[0];
-      if (track) track.addEventListener("ended", () => setCamState("ended"));
-      setCamState("live");
+      if (track) track.addEventListener("ended", () => {
+        if (camStream !== stream) return;
+        camStream = null;
+        videoElement.srcObject = null;
+        setCamState("ended");
+      });
+      setCamState(handLandmarker ? "live" : "loading-model");
       return true;
     } catch (e) {
       const n = e && e.name || "";
+      if (camStream) camStream.getTracks().forEach((t) => {
+        try {
+          t.stop();
+        } catch (_) {
+        }
+      });
+      camStream = null;
+      if (videoElement) videoElement.srcObject = null;
       if (n === "NotAllowedError" || n === "SecurityError" || n === "PermissionDeniedError") {
-        setCamState("denied", "\u5728\u5730\u5740\u680F\u6444\u50CF\u5934\u56FE\u6807\u91CC\u5141\u8BB8");
+        setCamState("denied", "\u8BF7\u5728\u6D4F\u89C8\u5668\u7684\u7F51\u7AD9\u8BBE\u7F6E\u4E2D\u5141\u8BB8\u6444\u50CF\u5934\uFF0C\u518D\u70B9\u624B\u52BF\u91CD\u8BD5");
       } else if (n === "NotReadableError" || n === "TrackStartError" || n === "AbortError") {
         setCamState("busy", "\u5173\u6389\u5176\u4ED6\u5360\u7528\u6444\u50CF\u5934\u7684\u6807\u7B7E\u9875");
         setTimeout(() => {
@@ -35144,6 +35198,8 @@
         }, 4e3);
       } else if (n === "NotFoundError" || n === "DevicesNotFoundError" || n === "OverconstrainedError") {
         setCamState("no-device");
+      } else if (e.message === "VideoPlayTimeout" || e.message === "VideoFrameTimeout" || n === "NotSupportedError") {
+        setCamState("error", "\u5DF2\u83B7\u6388\u6743\uFF0C\u4F46\u89C6\u9891\u6CA1\u6709\u5F00\u59CB\u64AD\u653E\uFF1B\u8BF7\u91CD\u65B0\u70B9\u624B\u52BF");
       } else {
         setCamState("error", n || String(e));
       }
@@ -35154,8 +35210,10 @@
     }
   }
   async function initMediaPipe() {
-    if (!await startCamera()) return;
+    if (modelStarting) return;
+    modelStarting = true;
     try {
+      if (!await startCamera()) return;
       const v = await FilesetResolver_1.forVisionTasks("./vendor/mediapipe/wasm");
       const opts = (delegate) => ({ baseOptions: { modelAssetPath: "./vendor/mediapipe/hand_landmarker.task", delegate }, runningMode: "VIDEO", numHands: 1 });
       try {
@@ -35164,13 +35222,19 @@
         console.warn("GPU delegate failed, retry CPU", errGPU);
         handLandmarker = await HandLandmarker_1.createFromOptions(v, opts("CPU"));
       }
-      predictWebcam();
+      setCamState("live");
+      if (!predictionLoopStarted) {
+        predictionLoopStarted = true;
+        predictWebcam();
+      }
     } catch (e) {
       console.warn("hand model failed", e);
       if (camStream) camStream.getTracks().forEach((t) => t.stop());
       camStream = null;
       if (videoElement) videoElement.srcObject = null;
-      setCamState("error", "\u624B\u52BF\u6A21\u578B\u52A0\u8F7D\u5931\u8D25");
+      setCamState("error", "\u6444\u50CF\u5934\u5DF2\u6388\u6743\uFF0C\u4F46\u624B\u52BF\u6A21\u578B\u52A0\u8F7D\u5931\u8D25\uFF1B\u8BF7\u70B9\u624B\u52BF\u91CD\u8BD5");
+    } finally {
+      modelStarting = false;
     }
   }
   (function bindCamRetry() {
@@ -35190,6 +35254,8 @@
   });
   var lvt = -1;
   var lastDetect = 0;
+  var detectErrors = 0;
+  var predictionLoopStarted = false;
   async function predictWebcam() {
     if (videoElement && handLandmarker && videoElement.readyState >= 2 && videoElement.currentTime !== lvt) {
       const now2 = performance.now();
@@ -35198,11 +35264,20 @@
         lvt = videoElement.currentTime;
         try {
           const r = handLandmarker.detectForVideo(videoElement, now2);
+          detectErrors = 0;
           processGestures(r);
           refreshHint();
           document.getElementById("cam-status").classList.toggle("active", r.landmarks.length > 0);
         } catch (e) {
-          console.warn(e);
+          console.warn("hand detection failed", e);
+          if (++detectErrors >= 3) {
+            if (camStream) camStream.getTracks().forEach((t) => t.stop());
+            camStream = null;
+            if (videoElement) videoElement.srcObject = null;
+            handLandmarker.close();
+            handLandmarker = null;
+            setCamState("error", "\u624B\u52BF\u8BC6\u522B\u8FD0\u884C\u5931\u8D25\uFF1B\u8BF7\u70B9\u624B\u52BF\u91CD\u8BD5");
+          }
         }
       }
     }
